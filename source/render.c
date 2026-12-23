@@ -34,8 +34,11 @@
 */
 
 #include "shared.h"
-/*** Vertical Counter Tables ***/
-extern uint8_t *vc_table[2][3];
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__GNUC__)
+#include <arm_neon.h>
+#define SMS_RENDER_NEON
+#endif
 
 static struct
 {
@@ -153,15 +156,6 @@ static uint8_t tms_palette[16*3][3] =
 	{255,255,255}
 };
 
-/* Attribute expansion table */
-static const uint32_t atex[4] =
-{
-	0x00000000,
-	0x10101010,
-	0x20202020,
-	0x30303030,
-};
-
 /* Bitplane to packed pixel LUT */
 static uint32_t bp_lut[0x10000];
 
@@ -170,60 +164,6 @@ static void update_bg_pattern_cache(void);
 #ifndef _8BPP_COLOR
 static void remap_8_to_16(int32_t line);
 #endif
-
-/* Macros to access memory 32-bits at a time (from MAME's drawgfx.c) */
-
-#ifdef ALIGN_DWORD
-
-static __inline__ uint32_t read_dword(void *address)
-{
-  if ((uint32_t)address & 3)
-  {
-#ifdef LSB_FIRST  /* little endian version */
-    return ( *((uint8_t *)address) +
-            (*((uint8_t *)address+1) << 8)  +
-            (*((uint8_t *)address+2) << 16) +
-            (*((uint8_t *)address+3) << 24) );
-#else       /* big endian version */
-    return ( *((uint8_t *)address+3) +
-            (*((uint8_t *)address+2) << 8)  +
-            (*((uint8_t *)address+1) << 16) +
-            (*((uint8_t *)address)   << 24) );
-#endif
-  }
-  else
-    return *(uint32_t *)address;
-}
-
-
-static __inline__ void write_dword(void *address, uint32_t data)
-{
-  if ((uint32_t)address & 3)
-  {
-#ifdef LSB_FIRST
-    *((uint8_t *)address) =  data;
-    *((uint8_t *)address+1) = (data >> 8);
-    *((uint8_t *)address+2) = (data >> 16);
-    *((uint8_t *)address+3) = (data >> 24);
-#else
-    *((uint8_t *)address+3) =  data;
-    *((uint8_t *)address+2) = (data >> 8);
-    *((uint8_t *)address+1) = (data >> 16);
-    *((uint8_t *)address)   = (data >> 24);
-#endif
-    return;
-  }
-  else
-    *(uint32_t *)address = data;
-}
-#else
-#define read_dword(address) *(uint32_t *)address
-#define write_dword(address,data) *(uint32_t *)address=data
-#endif
-
-
-/****************************************************************************/
-
 
 void render_shutdown(void)
 {
@@ -477,10 +417,31 @@ void render_line(int32_t line)
 	}
 }
 
+/* Each tile row is eight bytes. Horizontal scrolling can leave dst
+ * unaligned, so use memcpy for the packed load and store. */
+INLINE void sms_tile_span(uint8_t *dst, const uint16_t *nt, int scroll,
+                          int row, int column, int end)
+{
+#ifdef __clang__
+#pragma clang loop unroll_count(4)
+#endif
+	for (; column < end; ++column, dst += 8)
+	{
+		uint64_t pixels;
+		uint16_t attr = nt[(column + scroll) & 31];
+#ifndef LSB_FIRST
+		attr = (attr << 8) | (attr >> 8);
+#endif
+		memcpy(&pixels, &bg_pattern_cache[((attr & 0x7ff) << 6) | row], sizeof(pixels));
+		/* Replicate the palette and priority bits into all eight bytes. */
+		pixels |= (uint64_t)((attr >> 11) & 3) * UINT64_C(0x1010101010101010);
+		memcpy(dst, &pixels, sizeof(pixels));
+	}
+}
+
 /* Draw the Master System background */
 void render_bg_sms(int32_t line)
 {
-	int32_t locked = 0;
 	int32_t yscroll_mask = (vdp.extended) ? 256 : 224;
 	int32_t v_line = (line + vdp.vscroll) % yscroll_mask;
 	int32_t v_row  = (v_line & 7) << 3;
@@ -493,48 +454,23 @@ void render_bg_sms(int32_t line)
 	uint16_t *nt = (uint16_t *)&vdp.vram[nt_addr];
 	int32_t nt_scroll = (hscroll >> 3);
 	int32_t shift = (hscroll & 7);
-	uint32_t atex_mask;
-	uint32_t *cache_ptr;
-	uint32_t *linebuf_ptr = (uint32_t *)&linebuf[0 - shift];
-
 	/* Draw first column (clipped) */
-	if(shift)
+	if (shift)
 	{
-		int32_t x;
-		for(x = shift; x < 8; x++)
-			linebuf[(0 - shift) + (x)] = 0;
-		column++;
+		memset(linebuf, 0, 8); /* The next tile overwrites the overlap. */
+		column = 1;
 	}
 
-	/* Draw a line of the background */
-	for(; column < 32; column++)
+	if (vdp.reg[0] & 0x80)
 	{
-		/* Stop vertical scrolling for leftmost eight columns */
-		if((vdp.reg[0] & 0x80) && (!locked) && (column >= 24))
-		{
-			locked = 1;
-			v_row = (line & 7) << 3;
-			nt = (uint16_t *)&vdp.vram[nt_addr_stop_verticalscroll];
-		}
-
-		/* Get name table attribute word */
-		attr = nt[(column + nt_scroll) & 0x1F];
-
-#ifndef LSB_FIRST
-		attr = (((attr & 0xFF) << 8) | ((attr & 0xFF00) >> 8));
-#endif
-		/* Expand priority and palette bits */
-		atex_mask = atex[(attr >> 11) & 3];
-
-		/* Point to a line of pattern data in cache */
-		cache_ptr = (uint32_t *)&bg_pattern_cache[((attr & 0x7FF) << 6) | (v_row)];
-    
-		/* Copy the left half, adding the attribute bits in */
-		write_dword( &linebuf_ptr[(column << 1)] , read_dword( &cache_ptr[0] ) | (atex_mask));
-
-		/* Copy the right half, adding the attribute bits in */
-		write_dword( &linebuf_ptr[(column << 1) | (1)], read_dword( &cache_ptr[1] ) | (atex_mask));
+		/* Vertical scroll is locked for the last eight columns. */
+		sms_tile_span(linebuf + (column * 8 - shift), nt, nt_scroll, v_row, column, 24);
+		column = 24;
+		v_row = (line & 7) << 3;
+		nt = (uint16_t *)&vdp.vram[nt_addr_stop_verticalscroll];
 	}
+	sms_tile_span(linebuf + (column * 8 - shift), nt, nt_scroll, v_row, column, 32);
+	column = 32;
 
 	/* Draw last column (clipped) */
 	if(shift)
@@ -744,21 +680,32 @@ void palette_sync(int32_t index)
 	#endif
 }
 
+/* Return zero when the scanline sprite limit stops the search. */
+INLINE int add_sprite(const uint8_t *st, int i, int line, uint8_t yp)
+{
+	if (object_index_count == 8)
+	{
+		if (line < vdp.height)
+			vdp.spr_ovr = 1;
+		if (option.spritelimit)
+			return 0;
+	}
+	object_info[object_index_count].yrange = yp;
+	object_info[object_index_count].xpos = st[0x80 + (i << 1)];
+	object_info[object_index_count].attr = st[0x81 + (i << 1)];
+	++object_index_count;
+	return 1;
+}
+
 static void parse_satb(int32_t line)
 {
 	/* Pointer to sprite attribute table */
 	uint8_t *st = (uint8_t *)&vdp.vram[vdp.satb];
 
-	/* Sprite counter (64 max.) */
-	int32_t i = 0;
-
-	/* Line counter value */
-	uint8_t vc = vc_table[sms.display][vdp.extended][line];
-
 	/* Sprite height (8x8 by default) */
-	uint8_t yp;
 	uint8_t height = 8;
 	uint8_t zoomed = vdp.reg[1] & 0x01;
+	int base;
   
 	/* Adjust height for 8x16 sprites */
 	if(vdp.reg[1] & 0x02) 
@@ -768,49 +715,44 @@ static void parse_satb(int32_t line)
 	if(zoomed)
 		height <<= 1;
 
-	/* Sprite count for current line (8 max.) */
+	/* The optional hardware sprite limit is applied by add_sprite. */
 	object_index_count = 0;
 
-	for(i = 0; i < 64; i++)
+#if defined(SMS_RENDER_NEON) && defined(LSB_FIRST)
+	/* Gather the sprites on this line in table order, 16 Y coordinates
+	 * per load. The end marker also counts as a hit and stops the scan. */
+	for (base = 0; base < 64; base += 16)
 	{
-		/* Sprite Y position */
-		yp = st[i];
+		uint8x8_t packed;
+		uint64_t mask;
+		uint8x16_t y = vld1q_u8(st + base);
+		uint8x16_t dy = vsubq_u8(vdupq_n_u8((uint8_t)line),
+		                         vorrq_u8(y, vdupq_n_u8(zoomed)));
+		uint8x16_t hits = vcltq_u8(dy, vdupq_n_u8(height));
+		if (!vdp.extended)
+			hits = vorrq_u8(hits, vceqq_u8(y, vdupq_n_u8(208)));
 
-		/* Found end of sprite list marker for non-extended modes? */
-		if(vdp.extended == 0 && yp == 208)
-			return;
-
-		/* Wrap Y coordinate for sprites > 240 */
-		if(yp > 240) yp -= 256;
-
-		/* Compare sprite position with current line counter */
-		yp |= (zoomed);
- 		yp = line - yp;
-		
-		/* Sprite is within vertical range? */
-		if(yp < height)
+		/* Narrow each byte to a nibble and keep one bit per hit. */
+		packed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+		mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0) & UINT64_C(0x1111111111111111);
+		for (; mask; mask &= mask - 1)
 		{
-			/* Sprite limit reached? */
-			if (object_index_count == 8)
-			{
-				/* Flag is set only during active area */
-				if (line < vdp.height)
-				vdp.spr_ovr = 1;
-
-				/* End of sprite parsing */
-				if (option.spritelimit)
-					return;
-			}
-
-			/* Store sprite attributes for later processing */
-			object_info[object_index_count].yrange = yp;
-			object_info[object_index_count].xpos = st[0x80 + (i << 1)];
-			object_info[object_index_count].attr = st[0x81 + (i << 1)];
-
-			/* Increment Sprite count for current line */
-			++object_index_count;
+			int i = base + (__builtin_ctzll(mask) >> 2);
+			if ((!vdp.extended && st[i] == 208) ||
+			    !add_sprite(st, i, line, line - (st[i] | zoomed)))
+				return;
 		}
 	}
+#else
+	for (base = 0; base < 64; base++)
+	{
+		uint8_t yp = line - (st[base] | zoomed);
+		if (!vdp.extended && st[base] == 208)
+			return;
+		if (yp < height && !add_sprite(st, base, line, yp))
+			return;
+	}
+#endif
 }
 
 static void update_bg_pattern_cache(void)
@@ -860,10 +802,28 @@ static void remap_8_to_16(int32_t line)
 	
 	LOCK_VIDEO
 
-	for(i = 0; i < width; i++)
+	i = 0;
+#if defined(SMS_RENDER_NEON) && PALETTE_SIZE == 32 && PIXEL_MASK == 31
 	{
-		p[i] = pixel[ internal_buffer[i] & PIXEL_MASK ];
+		/* Split the current 32-color palette into two byte tables. Look up
+		 * 16 pixels at a time, then interleave back into native RGB565. */
+		const uint8x16x2_t a = vld2q_u8((const uint8_t *)pixel);
+		const uint8x16x2_t b = vld2q_u8((const uint8_t *)(pixel + 16));
+		const uint8x16x2_t lo = {{a.val[0], b.val[0]}};
+		const uint8x16x2_t hi = {{a.val[1], b.val[1]}};
+		for (; i + 16 <= width; i += 16)
+		{
+			uint8x16_t index = vandq_u8(vld1q_u8(internal_buffer + i),
+			                            vdupq_n_u8(PIXEL_MASK));
+			uint8x16_t low = vqtbl2q_u8(lo, index);
+			uint8x16_t high = vqtbl2q_u8(hi, index);
+			vst1q_u8((uint8_t *)(p + i), vzip1q_u8(low, high));
+			vst1q_u8((uint8_t *)(p + i + 8), vzip2q_u8(low, high));
+		}
 	}
+#endif
+	for (; i < width; i++)
+		p[i] = pixel[internal_buffer[i] & PIXEL_MASK];
 	
 	UNLOCK_VIDEO
 }
