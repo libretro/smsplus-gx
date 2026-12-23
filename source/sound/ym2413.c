@@ -453,8 +453,8 @@ static void advance_lfo(YM2413 *fm)
 	fm->LFO_PM = (fm->lfo_pm_cnt>>LFO_SH) & 7;
 }
 
-/* advance to next sample */
-static void advance(YM2413 *fm)
+/* Advance the envelope and phase generators. */
+static void advance_operators(YM2413 *fm)
 {
 	struct OPLL_CH *CH;
 	struct OPLL_SLOT *op;
@@ -644,7 +644,11 @@ static void advance(YM2413 *fm)
 			op->phase += op->freq;
 		}
 	}
+}
 
+INLINE void advance_noise(YM2413 *fm)
+{
+	int32_t i;
 	/*  The Noise Generator of the YM3812 is 23-bit shift register.
 	*   Period is equal to 2^23-2 samples.
 	*   Register works at sampling frequency of the chip, so output
@@ -1492,7 +1496,8 @@ static void sound_stream_update(YM2413 *fm, int16_t **buf, int32_t samples)
 
         buf[0][i] = _clip_short_ret(fm->output[0]);
         buf[1][i] = _clip_short_ret(fm->output[1]);
-        advance(fm);
+        advance_operators(fm);
+        advance_noise(fm);
     }
 }
 
@@ -1658,8 +1663,52 @@ void ym2413_write(YM2413 *fm, int32_t a, uint8_t v) {
         write_reg(fm, fm->address, v);
 }
 
+/* Restoring an all-zero register bank also enables FM_Update. In a
+ * completely idle chip only the shared clocks and noise generator move.
+ * Check actual operator state, including feedback, before using this path. */
+static int fm_idle(const YM2413 *fm)
+{
+	int i, j;
+	if (fm->rhythm & 0x20)
+		return 0;
+	for (i = 0; i < 9; i++)
+	{
+		const struct OPLL_SLOT *slots = fm->P_CH[i].SLOT;
+		if (slots[SLOT1].op1_out[0] || slots[SLOT1].op1_out[1])
+			return 0;
+		for (j = 0; j < 2; j++)
+		{
+			const struct OPLL_SLOT *op = &slots[j];
+			if (op->state != EG_OFF || op->freq || op->vib ||
+			    op->volume + op->TLL < ENV_QUIET)
+				return 0;
+		}
+	}
+	return 1;
+}
+
 void ym2413_update(YM2413 *fm, int16_t **buf, int32_t samples) {
-    sound_stream_update(fm, buf, samples);
+	if (samples <= 0)
+		return;
+	if (!fm_idle(fm))
+	{
+		sound_stream_update(fm, buf, samples);
+		return;
+	}
+	fm->output[0] = fm->output[1] = 0;
+	memset(buf[0], 0, samples * sizeof(*buf[0]));
+	memset(buf[1], 0, samples * sizeof(*buf[1]));
+	while (samples--)
+	{
+		advance_lfo(fm);
+		fm->eg_timer += fm->eg_timer_add;
+		while (fm->eg_timer >= fm->eg_timer_overflow)
+		{
+			fm->eg_timer -= fm->eg_timer_overflow;
+			fm->eg_cnt++;
+		}
+		advance_noise(fm);
+	}
 }
 
 uint8_t ym2413_read(YM2413 *fm, int32_t a) {
