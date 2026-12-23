@@ -3037,7 +3037,29 @@ OP(op,37) { F = (F & (SF | ZF | YF | XF | PF)) | CF | (A & (YF | XF));          
 
 OP(op,38) { jr_cond(F & CF, 0x38);                                                } /* JR   C,o         */
 OP(op,39) { add16(Z80.hl, Z80.sp);                                                    } /* ADD  HL,SP       */
-OP(op,3a) { Z80.ea = arg16(); A = rm(Z80.ea); WZ = Z80.ea + 1;                          } /* LD   A,(w)       */
+OP(op,3a) /* LD A,(nn) */
+{
+	Z80.ea = arg16();
+	A = rm(Z80.ea);
+	WZ = Z80.ea + 1;
+
+	/* LD A,(nn) / OR A / JR NZ,-6 polls a byte through cpu_readmap.
+	 * No instruction in the loop can change the mapping or the byte.
+	 * Reject prefixes and an interrupt deferred by EI. */
+	if (A && Z80.icount >= 29 && PC == (uint16_t)(PRVPC + 3) &&
+	    !Z80.nmi_pending && !(Z80.iff1 && Z80.irq_state != CLEAR_LINE) &&
+	    rm(PC) == 0xb7 && rm((uint16_t)(PC + 1)) == 0x20 &&
+	    rm((uint16_t)(PC + 2)) == 0xfa)
+	{
+		/* Starting just after LD, each OR (4), taken JR (12) and LD
+		 * (13) returns to this point with the same PC, PRVPC and WZ.
+		 * Leave any partial iteration to the instruction dispatcher. */
+		int32_t loops = Z80.icount / 29;
+		or_a(A);
+		Z80.r += 3 * loops;
+		Z80.icount -= 29 * loops;
+	}
+}
 OP(op,3b) { SP--;                                                                 } /* DEC  SP          */
 OP(op,3c) { A = inc(A);                                                           } /* INC  A           */
 OP(op,3d) { A = dec(A);                                                           } /* DEC  A           */
